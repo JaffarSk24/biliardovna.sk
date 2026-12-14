@@ -430,21 +430,47 @@ class AdminController extends Controller
     }
 
     /**
-     * Manage blocking (Full Dates Only)
+     * Manage blocking: whole days (calendar_blocked_dates) and hours on given days (blocked_slots)
      */
     public function blocking(): void
     {
         $db = \App\Database\Database::getInstance();
+        $tz = new \DateTimeZone('Europe/Bratislava');
+        $today = new \DateTime('today', $tz);
 
-        // Fetch calendar blocked dates
-        $blockedDates = $db->query("SELECT * FROM calendar_blocked_dates ORDER BY date DESC")->fetchAll(\PDO::FETCH_COLUMN);
+        $blockedDates = $db->query("SELECT date FROM calendar_blocked_dates ORDER BY date DESC")->fetchAll(\PDO::FETCH_COLUMN);
 
-        // Generate next 30 days for Quick Block
+        // Hour blocks still ahead, grouped by the form submit that created them
+        $stmt = $db->prepare("SELECT id, start_time, end_time, created_at FROM blocked_slots WHERE end_time > ? ORDER BY start_time");
+        $stmt->execute([$today->format('Y-m-d H:i:s')]);
+        $groups = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $from = substr($row['start_time'], 11, 5);
+            $to = substr($row['end_time'], 11, 5);
+            if ($to === '00:00') {
+                $to = '24:00';
+            }
+            $key = $row['created_at'] . '|' . $from . '|' . $to;
+            $groups[$key]['from'] = $from;
+            $groups[$key]['to'] = $to;
+            $groups[$key]['ids'][] = (int)$row['id'];
+            $groups[$key]['dates'][] = substr($row['start_time'], 0, 10);
+        }
+        $hourBlocks = [];
+        foreach ($groups as $group) {
+            $hourBlocks[] = [
+                'from' => $group['from'],
+                'to' => $group['to'],
+                'ids' => implode(',', $group['ids']),
+                'dates' => $this->formatDateRuns($group['dates']),
+            ];
+        }
+        usort($hourBlocks, fn($x, $y) => strcmp($x['dates'][0]['sort'], $y['dates'][0]['sort']));
+
+        // Next 30 days for Quick Block
         $quickDates = [];
-        $start = new \DateTime();
         for ($i = 0; $i < 30; $i++) {
-            $date = clone $start;
-            $date->modify("+$i days");
+            $date = (clone $today)->modify("+$i days");
             $dateStr = $date->format('Y-m-d');
             if (!in_array($dateStr, $blockedDates)) {
                 $quickDates[] = [
@@ -454,11 +480,41 @@ class AdminController extends Controller
             }
         }
 
+        $flash = $_SESSION['blocking_flash'] ?? null;
+        unset($_SESSION['blocking_flash']);
+
         $this->render('admin/blocking.twig', [
             'blocked_dates' => $blockedDates,
+            'hour_blocks' => $hourBlocks,
             'quick_dates' => $quickDates,
+            'today' => $today->format('Y-m-d'),
+            'flash' => $flash,
             'page_title' => 'Date Blocking'
         ]);
+    }
+
+    /**
+     * Sorted Y-m-d dates as runs of consecutive days: 01.12.2026 - 05.12.2026, 08.12.2026
+     */
+    private function formatDateRuns(array $dates): array
+    {
+        sort($dates);
+        $runs = [];
+        foreach ($dates as $date) {
+            $last = count($runs) - 1;
+            if ($last >= 0 && date('Y-m-d', strtotime($runs[$last]['end'] . ' +1 day')) === $date) {
+                $runs[$last]['end'] = $date;
+                continue;
+            }
+            $runs[] = ['start' => $date, 'end' => $date];
+        }
+
+        return array_map(fn($run) => [
+            'sort' => $run['start'],
+            'label' => $run['start'] === $run['end']
+                ? date('d.m.Y (D)', strtotime($run['start']))
+                : date('d.m.Y', strtotime($run['start'])) . ' - ' . date('d.m.Y', strtotime($run['end'])),
+        ], $runs);
     }
 
     /**
@@ -606,15 +662,162 @@ class AdminController extends Controller
         exit;
     }
 
+    /**
+     * Block one day or a range of days. Without hours the whole days are closed (calendar);
+     * with hours only that part of each day is closed. Existing bookings are left as they are.
+     */
     public function addCalendarBlock(): void
     {
-        if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST['date'])) {
-            $db = \App\Database\Database::getInstance();
-            $stmt = $db->prepare("INSERT IGNORE INTO calendar_blocked_dates (date) VALUES (?)");
-            $stmt->execute([$_POST['date']]);
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: /admin/blocking');
+            exit;
         }
+
+        $fail = function (string $text): void {
+            $_SESSION['blocking_flash'] = ['type' => 'error', 'text' => $text];
+            header('Location: /admin/blocking');
+            exit;
+        };
+
+        $parseDate = function (string $value): ?\DateTime {
+            $date = \DateTime::createFromFormat('!Y-m-d', $value);
+            return ($date && $date->format('Y-m-d') === $value) ? $date : null;
+        };
+
+        $dateFrom = $parseDate(trim($_POST['date'] ?? ''));
+        if (!$dateFrom) {
+            $fail('Choose a date.');
+        }
+        $dateToRaw = trim($_POST['date_to'] ?? '');
+        $dateTo = $dateToRaw === '' ? clone $dateFrom : $parseDate($dateToRaw);
+        if (!$dateTo) {
+            $fail('The end date is not valid.');
+        }
+        if ($dateTo < $dateFrom) {
+            $fail('The end date is before the start date.');
+        }
+        if ((int)$dateFrom->diff($dateTo)->days > 366) {
+            $fail('The range is too long, at most one year at a time.');
+        }
+
+        $timeFrom = trim($_POST['time_from'] ?? '');
+        $timeTo = trim($_POST['time_to'] ?? '');
+        $hourOf = function (string $value): ?int {
+            if (!preg_match('/^(\d{1,2}):00$/', $value, $m) || (int)$m[1] > 24) {
+                return null;
+            }
+            return (int)$m[1];
+        };
+
+        $dates = [];
+        for ($d = clone $dateFrom; $d <= $dateTo; $d->modify('+1 day')) {
+            $dates[] = $d->format('Y-m-d');
+        }
+
+        $db = \App\Database\Database::getInstance();
+        $intervals = [];
+
+        if ($timeFrom === '' && $timeTo === '') {
+            // Whole days, as before
+            $stmt = $db->prepare("INSERT IGNORE INTO calendar_blocked_dates (date) VALUES (?)");
+            foreach ($dates as $date) {
+                $stmt->execute([$date]);
+                $intervals[] = [$date . ' 00:00:00', date('Y-m-d', strtotime($date . ' +1 day')) . ' 00:00:00'];
+            }
+            $text = count($dates) === 1
+                ? 'Day ' . date('d.m.Y', strtotime($dates[0])) . ' is closed for booking.'
+                : 'Days ' . $dateFrom->format('d.m.Y') . ' - ' . $dateTo->format('d.m.Y') . ' are closed for booking.';
+        } else {
+            // Only "from" means until closing, only "to" means from the start of the day
+            $startHour = $timeFrom === '' ? 0 : $hourOf($timeFrom);
+            $endHour = $timeTo === '' ? 24 : $hourOf($timeTo);
+            if ($startHour === null || $endHour === null || $startHour > 23) {
+                $fail('The time is not valid.');
+            }
+            if ($endHour <= $startHour) {
+                $fail('The end time must be after the start time.');
+            }
+
+            $createdAt = (new \DateTime('now', new \DateTimeZone('Europe/Bratislava')))->format('Y-m-d H:i:s');
+            $exists = $db->prepare("SELECT 1 FROM blocked_slots WHERE start_time = ? AND end_time = ? AND service_id IS NULL AND resource_id IS NULL LIMIT 1");
+            $insert = $db->prepare("INSERT INTO blocked_slots (start_time, end_time, service_id, resource_id, created_at) VALUES (?, ?, NULL, NULL, ?)");
+            $db->beginTransaction();
+            try {
+                foreach ($dates as $date) {
+                    $start = sprintf('%s %02d:00:00', $date, $startHour);
+                    $end = $endHour === 24
+                        ? date('Y-m-d', strtotime($date . ' +1 day')) . ' 00:00:00'
+                        : sprintf('%s %02d:00:00', $date, $endHour);
+                    $intervals[] = [$start, $end];
+                    $exists->execute([$start, $end]);
+                    if (!$exists->fetchColumn()) {
+                        $insert->execute([$start, $end, $createdAt]);
+                    }
+                }
+                $db->commit();
+            } catch (\Throwable $e) {
+                $db->rollBack();
+                throw $e;
+            }
+
+            $hours = sprintf('%02d:00 - %02d:00', $startHour, $endHour);
+            $text = count($dates) === 1
+                ? 'Closed ' . $hours . ' on ' . date('d.m.Y', strtotime($dates[0])) . '.'
+                : 'Closed ' . $hours . ' every day from ' . $dateFrom->format('d.m.Y') . ' to ' . $dateTo->format('d.m.Y') . '.';
+        }
+
+        $_SESSION['blocking_flash'] = [
+            'type' => 'success',
+            'text' => $text,
+            'bookings' => $this->bookingsInIntervals($dates, $intervals),
+        ];
         header('Location: /admin/blocking');
         exit;
+    }
+
+    /**
+     * Active bookings that overlap the given periods (they stay valid, the admin is only told about them)
+     */
+    private function bookingsInIntervals(array $dates, array $intervals): array
+    {
+        if (!$dates) {
+            return [];
+        }
+        $db = \App\Database\Database::getInstance();
+        $placeholders = implode(',', array_fill(0, count($dates), '?'));
+        $stmt = $db->prepare("
+            SELECT b.id, b.booking_date, b.start_time, b.end_time, b.customer_name, r.name AS resource_name
+            FROM bookings b
+            LEFT JOIN resources r ON r.id = b.resource_id
+            WHERE b.booking_date IN ($placeholders) AND b.status IN ('pending', 'confirmed')
+            ORDER BY b.booking_date, b.start_time
+        ");
+        $stmt->execute($dates);
+
+        $found = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $booking) {
+            $start = strtotime($booking['booking_date'] . ' ' . $booking['start_time']);
+            $end = strtotime($booking['booking_date'] . ' ' . $booking['end_time']);
+            if ($end <= $start) {
+                $end = strtotime($booking['booking_date'] . ' ' . $booking['end_time'] . ' +1 day');
+            }
+            foreach ($intervals as [$from, $to]) {
+                if ($start < strtotime($to) && $end > strtotime($from)) {
+                    $found[] = sprintf(
+                        '#%d %s %s - %s, %s, %s',
+                        $booking['id'],
+                        date('d.m.Y', strtotime($booking['booking_date'])),
+                        substr($booking['start_time'], 0, 5),
+                        substr($booking['end_time'], 0, 5),
+                        $booking['resource_name'] ?? '',
+                        $booking['customer_name']
+                    );
+                    break;
+                }
+            }
+        }
+
+        return $found;
     }
 
     public function deleteCalendarBlock(): void
@@ -623,6 +826,23 @@ class AdminController extends Controller
             $db = \App\Database\Database::getInstance();
             $stmt = $db->prepare("DELETE FROM calendar_blocked_dates WHERE date = ?");
             $stmt->execute([$_POST['date']]);
+        }
+        header('Location: /admin/blocking');
+        exit;
+    }
+
+    /**
+     * Remove a group of hour blocks (ids created by one form submit)
+     */
+    public function deleteHourBlock(): void
+    {
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST['ids'])) {
+            $ids = array_values(array_filter(array_map('intval', explode(',', $_POST['ids']))));
+            if ($ids) {
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = \App\Database\Database::getInstance()->prepare("DELETE FROM blocked_slots WHERE id IN ($placeholders)");
+                $stmt->execute($ids);
+            }
         }
         header('Location: /admin/blocking');
         exit;

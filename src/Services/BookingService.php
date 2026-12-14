@@ -317,17 +317,26 @@ class BookingService
             }
 
             // Booking must fit into the club's opening hours for that day
+            // (wall-clock hours, so the day the clocks change is counted right)
             [$openHour, $closeHour] = OpeningHours::forDate($data['booking_date']);
-            $dayStart = new DateTime($data['booking_date']);
-            $openAt = (clone $dayStart)->modify("+{$openHour} hours");
-            $closeAt = (clone $dayStart)->modify("+{$closeHour} hours");
-            if ($startDateTime < $openAt || $endDateTime > $closeAt) {
+            $at = fn(int $hour) => $hour >= 24
+                ? (new DateTime($data['booking_date']))->modify('+1 day')
+                : new DateTime(sprintf('%s %02d:00', $data['booking_date'], $hour));
+            if ($startDateTime < $at($openHour) || $endDateTime > $at($closeHour)) {
                 $errors[] = 'Booking is outside opening hours';
             }
 
             // Days closed in the admin calendar
             if ($this->isDateBlocked($data['booking_date'])) {
                 $errors[] = 'This day is closed for booking';
+            } elseif (BlockingService::isPeriodBlocked(
+                $startDateTime,
+                $endDateTime,
+                (int)($data['service_id'] ?? 0) ?: null,
+                (int)($data['resource_id'] ?? 0) ?: null
+            )) {
+                // Hours closed in the admin for these dates
+                $errors[] = 'This time is closed for booking';
             }
         }
 

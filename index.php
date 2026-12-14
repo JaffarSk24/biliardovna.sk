@@ -397,6 +397,10 @@ $router->post('/admin/blocking/calendar/delete', function () use ($language) {
     (new AdminController($language))->deleteCalendarBlock();
 });
 
+$router->post('/admin/blocking/hours/delete', function () use ($language) {
+    (new AdminController($language))->deleteHourBlock();
+});
+
 // Popup Settings
 $router->get('/admin/popup', function () use ($language) {
     (new AdminController($language))->popupSettings();
@@ -409,6 +413,10 @@ $router->post('/admin/popup/save', function () use ($language) {
 $router->get('/api/blocked-dates', function () {
     $db = \App\Database\Database::getInstance();
     $dates = $db->query("SELECT date FROM calendar_blocked_dates ORDER BY date ASC")->fetchAll(\PDO::FETCH_COLUMN);
+    // Days whose whole opening hours are closed by hour blocks look closed in the calendar too
+    $today = (new \DateTime('now', new \DateTimeZone('Europe/Bratislava')))->format('Y-m-d');
+    $dates = array_values(array_unique(array_merge($dates, \App\Services\BlockingService::datesClosedByHourBlocks($today))));
+    sort($dates);
     $holidays = $db->query("SELECT holiday_date FROM holidays ORDER BY holiday_date ASC")->fetchAll(\PDO::FETCH_COLUMN);
     header('Content-Type: application/json');
     echo json_encode(['dates' => $dates, 'holidays' => $holidays]);

@@ -4,19 +4,66 @@
 {% block content %}
 <div class="admin-card">
     <div style="border-bottom: 1px solid var(--admin-border); margin-bottom: 20px; padding-bottom: 10px;">
-        <h3 style="color: var(--color-gold);">Block Full Date (Calendar Inactive)</h3>
-        <p style="color: var(--color-muted);">This will make the date <strong>unselectable</strong> in the booking calendar.</p>
+        <h3 style="color: var(--color-gold);">Block Dates or Hours</h3>
+        <p style="color: var(--color-muted);">Pick one date or a range. Leave the time empty to close the <strong>whole day</strong> (unselectable in the booking calendar). Set a time to close only those hours on every chosen day. Existing bookings are not touched.</p>
     </div>
-    
-    <form method="post" action="/admin/blocking/calendar/add" class="form-group" style="display: flex; gap: 10px; align-items: flex-end;">
-        <div style="flex: 1;">
-            <label for="block_date">Date to Block</label>
-            <input type="date" id="block_date" name="date" required>
+
+    {% if flash %}
+        <div style="margin-bottom: 20px; padding: 12px 16px; border-radius: 6px; {% if flash.type == 'error' %}background: rgba(231, 76, 60, 0.15); border: 1px solid rgba(231, 76, 60, 0.4); color: #e74c3c;{% else %}background: rgba(46, 204, 113, 0.12); border: 1px solid rgba(46, 204, 113, 0.4); color: #2ecc71;{% endif %}">
+            {{ flash.text }}
+            {% if flash.bookings is defined and flash.bookings|length > 0 %}
+                <div style="margin-top: 10px; color: #f1c40f;">
+                    These bookings fall into the closed time. They stay valid, contact the customers if needed:
+                    <ul style="margin: 6px 0 0 18px;">
+                        {% for b in flash.bookings %}<li>{{ b }}</li>{% endfor %}
+                    </ul>
+                </div>
+            {% endif %}
         </div>
-        <button type="submit" class="btn btn-primary">Block Date</button>
+    {% endif %}
+
+    <form method="post" action="/admin/blocking/calendar/add" class="form-group" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end;">
+        <div style="flex: 1 1 150px;">
+            <label for="block_date">Date from</label>
+            <input type="date" id="block_date" name="date" min="{{ today }}" required>
+        </div>
+        <div style="flex: 1 1 150px;">
+            <label for="block_date_to">Date to (optional)</label>
+            <input type="date" id="block_date_to" name="date_to" min="{{ today }}">
+        </div>
+        <div style="flex: 1 1 120px;">
+            <label for="block_time_from">Time from</label>
+            <select id="block_time_from" name="time_from">
+                <option value="">Whole day</option>
+                {% for h in 0..23 %}<option value="{{ '%02d'|format(h) }}:00">{{ '%02d'|format(h) }}:00</option>{% endfor %}
+            </select>
+        </div>
+        <div style="flex: 1 1 120px;">
+            <label for="block_time_to">Time to</label>
+            <select id="block_time_to" name="time_to">
+                <option value="">Closing</option>
+                {% for h in 1..24 %}<option value="{{ '%02d'|format(h) }}:00">{{ h == 24 ? '24:00 (midnight)' : '%02d'|format(h) ~ ':00' }}</option>{% endfor %}
+            </select>
+        </div>
+        <button type="submit" class="btn btn-primary">Block</button>
     </form>
 
-    <h4 style="margin-top: 30px; margin-bottom: 10px; color: var(--admin-text);">Quick Block (Next 30 Days)</h4>
+    <h4 style="margin-top: 30px; margin-bottom: 15px; color: var(--admin-text);">Blocked Hours:</h4>
+    <div style="display: flex; flex-wrap: wrap; gap: 10px;">
+        {% for hb in hour_blocks %}
+            <div style="background: rgba(230, 126, 34, 0.15); border: 1px solid rgba(230, 126, 34, 0.35); color: #e67e22; padding: 5px 15px; border-radius: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px;">
+                <span>{{ hb.from }} - {{ hb.to }}, {% for d in hb.dates %}{{ d.label }}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+                <form method="post" action="/admin/blocking/hours/delete" style="display:inline;">
+                    <input type="hidden" name="ids" value="{{ hb.ids }}">
+                    <button type="submit" title="Unblock" style="background: none; border: none; color: #e67e22; cursor: pointer; font-size: 1.2em; line-height: 1;">&times;</button>
+                </form>
+            </div>
+        {% else %}
+            <p style="color: var(--color-muted);">No hours blocked.</p>
+        {% endfor %}
+    </div>
+
+    <h4 style="margin-top: 30px; margin-bottom: 10px; color: var(--admin-text);">Quick Block Whole Day (Next 30 Days)</h4>
     <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; margin-bottom: 30px;">
         {% for qd in quick_dates %}
         <form method="post" action="/admin/blocking/calendar/add">
@@ -28,7 +75,7 @@
         {% endfor %}
     </div>
 
-    <h4 style="margin-top: 30px; margin-bottom: 15px; color: var(--admin-text);">Blocked Dates:</h4>
+    <h4 style="margin-top: 30px; margin-bottom: 15px; color: var(--admin-text);">Blocked Whole Days:</h4>
     <div style="display: flex; flex-wrap: wrap; gap: 10px;">
         {% for date in blocked_dates %}
             <div style="background: rgba(231, 76, 60, 0.2); border: 1px solid rgba(231, 76, 60, 0.3); color: #e74c3c; padding: 5px 15px; border-radius: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px;">
@@ -43,4 +90,16 @@
         {% endfor %}
     </div>
 </div>
+
+<script>
+    // "Date to" can't be before "Date from"
+    (function () {
+        var from = document.getElementById('block_date');
+        var to = document.getElementById('block_date_to');
+        from.addEventListener('change', function () {
+            to.min = from.value || to.min;
+            if (to.value && to.value < from.value) to.value = '';
+        });
+    })();
+</script>
 {% endblock %}
