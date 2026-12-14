@@ -488,6 +488,8 @@ class AdminController extends Controller
             'hour_blocks' => $hourBlocks,
             'quick_dates' => $quickDates,
             'today' => $today->format('Y-m-d'),
+            // Day of week => [opening hour, closing hour]; the time lists offer only these hours
+            'opening_hours' => \App\Services\OpeningHours::week(),
             'flash' => $flash,
             'page_title' => 'Date Blocking'
         ]);

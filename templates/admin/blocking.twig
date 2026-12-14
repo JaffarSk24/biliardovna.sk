@@ -2,10 +2,12 @@
 
 
 {% block content %}
+{% set min_open = min(opening_hours|map(d => d[0])) %}
+{% set max_close = max(opening_hours|map(d => d[1])) %}
 <div class="admin-card">
     <div style="border-bottom: 1px solid var(--admin-border); margin-bottom: 20px; padding-bottom: 10px;">
         <h3 style="color: var(--color-gold);">Block Dates or Hours</h3>
-        <p style="color: var(--color-muted);">Pick one date or a range. Leave the time empty to close the <strong>whole day</strong> (unselectable in the booking calendar). Set a time to close only those hours on every chosen day. Existing bookings are not touched.</p>
+        <p style="color: var(--color-muted);">Pick one date or a range. Leave both times empty to close the <strong>whole day</strong> (unselectable in the booking calendar). Set a time to close only those hours on every chosen day. Existing bookings are not touched.</p>
     </div>
 
     {% if flash %}
@@ -34,15 +36,15 @@
         <div style="flex: 1 1 120px;">
             <label for="block_time_from">Time from</label>
             <select id="block_time_from" name="time_from">
-                <option value="">Whole day</option>
-                {% for h in 0..23 %}<option value="{{ '%02d'|format(h) }}:00">{{ '%02d'|format(h) }}:00</option>{% endfor %}
+                <option value="">Opening</option>
+                {% for h in min_open..(max_close - 1) %}<option value="{{ '%02d'|format(h) }}:00">{{ '%02d'|format(h) }}:00</option>{% endfor %}
             </select>
         </div>
         <div style="flex: 1 1 120px;">
             <label for="block_time_to">Time to</label>
             <select id="block_time_to" name="time_to">
                 <option value="">Closing</option>
-                {% for h in 1..24 %}<option value="{{ '%02d'|format(h) }}:00">{{ h == 24 ? '24:00 (midnight)' : '%02d'|format(h) ~ ':00' }}</option>{% endfor %}
+                {% for h in (min_open + 1)..max_close %}<option value="{{ '%02d'|format(h) }}:00">{{ h == 24 ? '24:00 (midnight)' : '%02d'|format(h) ~ ':00' }}</option>{% endfor %}
             </select>
         </div>
         <button type="submit" class="btn btn-primary">Block</button>
@@ -92,14 +94,65 @@
 </div>
 
 <script>
-    // "Date to" can't be before "Date from"
+    // Time lists show only real slot hours: the opening hours of the chosen days
+    // (all week while no date is picked), and "Time to" only after "Time from".
     (function () {
+        var week = {{ opening_hours|json_encode|raw }};
         var from = document.getElementById('block_date');
         var to = document.getElementById('block_date_to');
+        var timeFrom = document.getElementById('block_time_from');
+        var timeTo = document.getElementById('block_time_to');
+
+        function pad(h) { return (h < 10 ? '0' : '') + h + ':00'; }
+
+        function hoursForChosenDays() {
+            var days = [];
+            if (from.value) {
+                var d = new Date(from.value + 'T12:00:00');
+                var end = new Date((to.value && to.value >= from.value ? to.value : from.value) + 'T12:00:00');
+                for (var i = 0; d <= end && i < 7; i++) {
+                    days.push(d.getDay() === 0 ? 7 : d.getDay());
+                    d.setDate(d.getDate() + 1);
+                }
+            } else {
+                days = [1, 2, 3, 4, 5, 6, 7];
+            }
+            var open = 24, close = 0;
+            days.forEach(function (day) {
+                var h = week[day] || week[String(day)];
+                if (!h) return;
+                open = Math.min(open, h[0]);
+                close = Math.max(close, h[1]);
+            });
+            return [open, close];
+        }
+
+        function fill(select, firstLabel, start, end, keep) {
+            select.innerHTML = '';
+            select.add(new Option(firstLabel, ''));
+            for (var h = start; h <= end; h++) {
+                select.add(new Option(h === 24 ? '24:00 (midnight)' : pad(h), pad(h)));
+            }
+            var values = Array.prototype.map.call(select.options, function (o) { return o.value; });
+            select.value = values.indexOf(keep) >= 0 ? keep : '';
+        }
+
+        function rebuild() {
+            var hours = hoursForChosenDays();
+            var keepFrom = timeFrom.value, keepTo = timeTo.value;
+            fill(timeFrom, 'Opening', hours[0], hours[1] - 1, keepFrom);
+            var startTo = timeFrom.value ? parseInt(timeFrom.value, 10) + 1 : hours[0] + 1;
+            fill(timeTo, 'Closing', startTo, hours[1], keepTo);
+        }
+
         from.addEventListener('change', function () {
             to.min = from.value || to.min;
             if (to.value && to.value < from.value) to.value = '';
+            rebuild();
         });
+        to.addEventListener('change', rebuild);
+        timeFrom.addEventListener('change', rebuild);
+        rebuild();
     })();
 </script>
 {% endblock %}
